@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>เกมจับท่าทาง (Pose Match)</title>
+  <style>
+    body{font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial; margin:0; padding:0; background:#0f1720; color:#e6eef8; display:flex; flex-direction:column; align-items:center; min-height:100vh;}
+    header{padding:18px; text-align:center;}
+    #game {display:flex; gap:16px; align-items:flex-start; max-width:1100px; width:100%; padding:12px; box-sizing:border-box;}
+    #left {flex:1; display:flex; flex-direction:column; gap:12px;}
+    #videoWrap {position:relative; width:100%; max-width:640px; background:#000; border-radius:8px; overflow:hidden;}
+    video {width:100%; height:auto; transform: scaleX(-1);} /* mirror for user */
+    canvas {position:absolute; left:0; top:0; pointer-events:none;}
+    #hud {display:flex; gap:8px; align-items:center; justify-content:space-between; margin-top:8px;}
+    .card {background:#112; padding:10px 12px; border-radius:8px; min-width:120px; text-align:center; box-shadow:0 4px 14px rgba(0,0,0,0.6);}
+    #right {width:340px; display:flex; flex-direction:column; gap:12px;}
+    .targetPreview {background:#081022; border-radius:8px; padding:12px; text-align:center;}
+    .big {font-size:22px; font-weight:700;}
+    .small {font-size:13px; opacity:0.85;}
+    button {padding:8px 12px; border-radius:8px; border:0; cursor:pointer; background:#1f9fff; color:#002; font-weight:700;}
+    #status {padding:8px; border-radius:8px; background:#062233; min-height:40px;}
+    footer{margin-top:18px; font-size:13px; color:#9fb7cf; opacity:0.9;}
+    @media(max-width:900px){ #game{flex-direction:column; align-items:center;} #right{width:100%}}
+  </style>
+</head>
+<body>
+<header>
+  <h1>เกมจับท่าทาง — Match the Pose</h1>
+  <div class="small">เลียนแบบท่าที่ขึ้นให้ถูกภายในเวลาที่กำหนด</div>
+</header>
+
+<div id="game">
+  <div id="left">
+    <div id="videoWrap">
+      <video id="video" playsinline></video>
+      <canvas id="overlay"></canvas>
+    </div>
+    <div id="hud">
+      <div class="card">
+        <div class="small">คะแนน</div>
+        <div id="score" class="big">0</div>
+      </div>
+      <div class="card">
+        <div class="small">รอบ</div>
+        <div id="round" class="big">0 / 10</div>
+      </div>
+      <div class="card">
+        <div class="small">เวลา</div>
+        <div id="timer" class="big">--</div>
+      </div>
+      <div style="flex:1; display:flex; justify-content:flex-end;">
+        <button id="startBtn">เริ่มเกม</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="right">
+    <div class="targetPreview card">
+      <div class="small">ท่าสุ่มของรอบนี้</div>
+      <div id="targetName" class="big">-</div>
+      <div id="targetHint" class="small" style="margin-top:8px; color:#bfe8ff;">-</div>
+    </div>
+
+    <div id="status" class="card">สถานะ: รอเริ่มเกม</div>
+
+    <div class="card">
+      <div class="small">คำแนะนำ</div>
+      <ul style="margin:8px 0 0 16px; padding:0;">
+        <li>ยืนให้กล้องเห็นทั้งตัว (หรือครึ่งตัวแล้วแต่ท่า)</li>
+        <li>เริ่มจากซ้าย-ขวาแนวกระจก (กล้องจะ mirror)</li>
+        <li>ถ้าแสงน้อยลองเพิ่มแสงเพื่อการจับจุดที่ดีกว่า</li>
+      </ul>
+    </div>
+
+    <div class="card" style="text-align:center;">
+      <button id="calibrateBtn">คาลิเบรต (ตั้งค่าเริ่มต้น)</button>
+      <div class="small" style="margin-top:8px;">กดเพื่อบันทึกตำแหน่งปกติของผู้เล่น (ไม่บังคับ แต่ช่วยได้)</div>
+      <div style="margin-top:8px;" class="small">Best: <span id="bestScore">0</span></div>
+    </div>
+  </div>
+</div>
+
+<footer>
+  สร้างโดย ChatGPT — บันทึกเป็นไฟล์ .html แล้วเปิดในเบราว์เซอร์ / ใช้ได้ทั้งมือถือและเดสก์ท็อป
+</footer>
+
+<script type="module">
+/*
+  Dependencies: TensorFlow.js + @tensorflow-models/pose-detection (MoveNet)
+  CDN versions used here are examples; ถ้าต้องการอัปเดตเวอร์ชัน ให้เปลี่ยน URL ตามที่ต้องการ
+*/
+import * as tf from 'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.21.0/dist/tf.min.js';
+import * as posedetection from 'https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@0.0.7/dist/pose-detection.min.js';
+
+// Elements
+const video = document.getElementById('video');
+const canvas = document.getElementById('overlay');
+const ctx = canvas.getContext('2d');
+const startBtn = document.getElementById('startBtn');
+const calibrateBtn = document.getElementById('calibrateBtn');
+
+const scoreEl = document.getElementById('score');
+const roundEl = document.getElementById('round');
+const timerEl = document.getElementById('timer');
+const targetNameEl = document.getElementById('targetName');
+const targetHintEl = document.getElementById('targetHint');
+const statusEl = document.getElementById('status');
+const bestScoreEl = document.getElementById('bestScore');
+
+let detector = null;
+let rafId = null;
+let isDetecting = false;
+let modelLoaded = false;
+
+// smoothing storage
+let prevKeypoints = null;
+const SMOOTH_ALPHA = 0.6; // 0..1 (higher = smoother)
+
+// audio feedback
+const audioCtx = (typeof AudioContext !== 'undefined') ? new AudioContext() : null;
+function beep(freq=880, dur=0.08, vol=0.12){
+  if(!audioCtx) return;
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = 'sine';
+  o.frequency.value = freq;
+  g.gain.value = vol;
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start();
+  o.stop(audioCtx.currentTime + dur);
+}
+
+let GAME = {
+  roundsTotal: 10,
+  currentRound: 0,
+  score: 0,
+  timePerRound: 8, // seconds to match
+  running: false,
+  currentTarget: null,
+  countdown: 0,
+  calibrated: null,
+  // hold detection
+  matchedSince: 0,
+  requiredHoldMs: 650, // keep pose matched for this long to confirm
+};
+
+// Utility helpers
+function getKey(keypoints, name) {
+  if (!keypoints) return null;
+  return keypoints.find(k => k.name === name) || null;
+}
+function distance(a, b){
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+function midPoint(a,b){
+  return {x:(a.x+b.x)/2, y:(a.y+b.y)/2};
+}
+
+// Resize canvas to match video
+function resizeCanvasToVideo() {
+  const w = video.videoWidth;
+  const h = video.videoHeight;
+  if (!w || !h) return;
+  canvas.width = w;
+  canvas.height = h;
+  canvas.style.width = video.style.width || video.offsetWidth + 'px';
+  canvas.style.height = video.style.height || video.offsetHeight + 'px';
+}
+
+// Simple exponential smoothing for keypoints to reduce jitter
+function smoothKeypoints(kps){
+  if(!prevKeypoints){
+    prevKeypoints = kps.map(k => ({...k}));
+    return prevKeypoints;
+  }
+  const out = kps.map((k, i) => {
+    const p = prevKeypoints[i] || k;
+    return {
+      ...k,
+      x: SMOOTH_ALPHA * p.x + (1 - SMOOTH_ALPHA) * k.x,
+      y: SMOOTH_ALPHA * p.y + (1 - SMOOTH_ALPHA) * k.y,
+      score: SMOOTH_ALPHA * p.score + (1 - SMOOTH_ALPHA) * k.score
+    };
+  });
+  prevKeypoints = out.map(k => ({...k}));
+  return out;
+}
+
+// Draw keypoints and skeleton (no canvas mirroring — model will output flipped coords to match mirrored video)
+function drawResults(pose) {
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  if (!pose) return;
+
+  // keypoints
+  for (const kp of pose.keypoints) {
+    const {x,y,score} = kp;
+    if (score < 0.25) continue;
+    ctx.beginPath();
+    ctx.fillStyle = 'rgba(0,200,255,0.9)';
+    ctx.arc(x, y, 6, 0, Math.PI*2);
+    ctx.fill();
+    ctx.closePath();
+  }
+  // skeleton
+  const pairs = [
+    ['left_shoulder','right_shoulder'],
+    ['left_hip','right_hip'],
+    ['left_shoulder','left_elbow'], ['left_elbow','left_wrist'],
+    ['right_shoulder','right_elbow'], ['right_elbow','right_wrist'],
+    ['left_shoulder','left_hip'], ['right_shoulder','right_hip'],
+    ['left_hip','left_knee'], ['left_knee','left_ankle'],
+    ['right_hip','right_knee'], ['right_knee','right_ankle']
+  ];
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+  for (const [a,b] of pairs) {
+    const A = getKey(pose.keypoints, a);
+    const B = getKey(pose.keypoints, b);
+    if (!A || !B || A.score < 0.25 || B.score < 0.25) continue;
+    ctx.beginPath();
+    ctx.moveTo(A.x, A.y);
+    ctx.lineTo(B.x, B.y);
+    ctx.stroke();
+    ctx.closePath();
+  }
+}
+
+// Compute torso height to use as scale (average hip y - average shoulder y)
+function torsoHeight(keypoints){
+  const leftS = getKey(keypoints, 'left_shoulder');
+  const rightS = getKey(keypoints, 'right_shoulder');
+  const leftH = getKey(keypoints, 'left_hip');
+  const rightH = getKey(keypoints, 'right_hip');
+  if (!leftS || !rightS || !leftH || !rightH) return null;
+  const avgShoulderY = (leftS.y + rightS.y) / 2;
+  const avgHipY = (leftH.y + rightH.y) / 2;
+  const h = Math.abs(avgHipY - avgShoulderY);
+  return h > 1 ? h : null;
+}
+
+// Targets using relative thresholds (based on torso height)
+const TARGETS = [
+  {
+    id: 'hands_up',
+    name: 'ยกแขนขึ้น',
+    hint: 'ยกแขนทั้งสองข้างขึ้นเหนือหัว',
+    match: (keypoints, tHeight) => {
+      const leftW = getKey(keypoints, 'left_wrist');
+      const rightW = getKey(keypoints, 'right_wrist');
+      const leftS = getKey(keypoints, 'left_shoulder');
+      const rightS = getKey(keypoints, 'right_shoulder');
+      if (!leftW || !rightW || !leftS || !rightS || !tHeight) return false;
+      // wrists significantly above shoulders (threshold relative to torso height)
+      const thresh = 0.35 * tHeight;
+      return (leftW.y < leftS.y - thresh && rightW.y < rightS.y - thresh);
+    }
+  },
+  {
+    id: 't_pose',
+    name: 'T-pose (กางแขน)',
+    hint: 'กางแขนให้แขนขนานกับพื้น',
+    match: (keypoints, tHeight) => {
+      const leftW = getKey(keypoints, 'left_wrist');
+      const rightW = getKey(keypoints, 'right_wrist');
+      const leftS = getKey(keypoints, 'left_shoulder');
+      const rightS = getKey(keypoints, 'right_shoulder');
+      const leftE = getKey(keypoints, 'left_elbow');
+      const rightE = getKey(keypoints, 'right_elbow');
+      if (!leftW || !rightW || !leftS || !rightS || !leftE || !rightE || !tHeight) return false;
+      // wrists roughly at shoulder y (+/- small tolerance)
+      const yTol = 0.22 * tHeight;
+      const wristsAtShoulderLevel = Math.abs(leftW.y - leftS.y) < yTol && Math.abs(rightW.y - rightS.y) < yTol;
+      // arm straight-ish: elbow roughly in line (angle near 180) — use vector dot product
+      function angleStraight(A,B,C){ // angle ABC in degrees
+        const v1 = {x:A.x-B.x, y:A.y-B.y};
+        const v2 = {x:C.x-B.x, y:C.y-B.y};
+        const dot = v1.x*v2.x + v1.y*v2.y;
+        const mag = Math.hypot(v1.x,v1.y)*Math.hypot(v2.x,v2.y);
+        if(!mag) return 180;
+        const cos = Math.max(-1, Math.min(1, dot/mag));
+        return Math.acos(cos)*180/Math.PI;
+      }
+      const leftAngle = angleStraight(leftS, leftE, leftW);
+      const rightAngle = angleStraight(rightS, rightE, rightW);
+      const straightEnough = leftAngle > 150 && rightAngle > 150;
+      // wide enough: distance between wrists relative to shoulder width
+      const shoulderWidth = distance(leftS, rightS);
+      const wristDist = distance(leftW, rightW);
+      const wideEnough = wristDist > 1.4 * shoulderWidth;
+      return wristsAtShoulderLevel && straightEnough && wideEnough;
+    }
+  },
+  {
+    id: 'squat',
+    name: 'ย่อเข่า (Squat)',
+    hint: 'ย่อเข่าลงให้สะโพกต่ำกว่าปกติ',
+    match: (keypoints, tHeight) => {
+      const leftK = getKey(keypoints, 'left_knee');
+      const rightK = getKey(keypoints, 'right_knee');
+      const leftH = getKey(keypoints, 'left_hip');
+      const rightH = getKey(keypoints, 'right_hip');
+      if (!leftK || !rightK || !leftH || !rightH || !tHeight) return false;
+      // knee y lower (bigger) than hip y by fraction of torso height
+      const thresh = 0.22 * tHeight;
+      const leftSquat = leftK.y > leftH.y + thresh;
+      const rightSquat = rightK.y > rightH.y + thresh;
+      return leftSquat && rightSquat;
+    }
+  }
+];
+
+// Camera init
+async function initCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user', width:{ideal:640}, height:{ideal:480}}, audio:false});
+    video.srcObject = stream;
+    await video.play();
+    resizeCanvasToVideo();
+  } catch (err) {
+    throw new Error('ไม่สามารถเข้าถึงกล้อง: ' + err.message);
+  }
+}
+
+// Load model
+async function loadModel(){
+  statusEl.textContent = 'กำลังโหลดโมเดล...';
+  const model = posedetection.SupportedModels.MoveNet;
+  const detectorConfig = {modelType: posedetection.movenet.modelType.SINGLEPOSE_LIGHTNING};
+  detector = await posedetection.createDetector(model, detectorConfig);
+  modelLoaded = true;
+  statusEl.textContent = 'พร้อมใช้งาน — กด "เริ่มเกม"';
+}
+
+// Main detection loop
+async function detectLoop(){
+  if (!isDetecting) return;
+  if (!detector) return;
+  try {
+    // flipHorizontal: true => output coordinates match mirrored video (because we mirror video via CSS)
+    const poses = await detector.estimatePoses(video, {maxPoses:1, flipHorizontal:true});
+    const pose = poses && poses[0] ? poses[0] : null;
+    if (pose) {
+      // smooth keypoints
+      pose.keypoints = smoothKeypoints(pose.keypoints);
+      drawResults(pose);
+      evaluatePose(pose);
+    } else {
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+    }
+  } catch (e) {
+    console.error('detect error', e);
+  }
+  rafId = requestAnimationFrame(detectLoop);
+}
+
+// Game logic
+function startGame() {
+  GAME.currentRound = 0;
+  GAME.score = 0;
+  GAME.running = true;
+  scoreEl.textContent = GAME.score;
+  bestScoreEl.textContent = localStorage.getItem('pose_best') || 0;
+  nextRound();
+  isDetecting = true;
+  statusEl.textContent = 'เกมเริ่มแล้ว! พยายามเลียนแบบท่าให้เหมือน';
+  detectLoop();
+}
+
+function endGame() {
+  GAME.running = false;
+  isDetecting = false;
+  if (rafId) cancelAnimationFrame(rafId);
+  statusEl.textContent = `เกมจบ! คะแนนรวม: ${GAME.score} / ${GAME.roundsTotal}`;
+  targetNameEl.textContent = '-';
+  targetHintEl.textContent = '-';
+  timerEl.textContent = '--';
+  roundEl.textContent = `${GAME.currentRound} / ${GAME.roundsTotal}`;
+  // store best
+  const best = parseInt(localStorage.getItem('pose_best') || '0', 10);
+  if (GAME.score > best) {
+    localStorage.setItem('pose_best', GAME.score);
+    bestScoreEl.textContent = GAME.score;
+    statusEl.textContent += ' (ใหม่! สถิติสูงสุด)';
+  }
+}
+
+let roundTimerInterval = null;
+function nextRound(){
+  if (roundTimerInterval){ clearInterval(roundTimerInterval); roundTimerInterval = null; }
+  if (GAME.currentRound >= GAME.roundsTotal) {
+    endGame();
+    return;
+  }
+  GAME.currentRound++;
+  roundEl.textContent = `${GAME.currentRound} / ${GAME.roundsTotal}`;
+  // pick random target
+  GAME.currentTarget = TARGETS[Math.floor(Math.random()*TARGETS.length)];
+  targetNameEl.textContent = GAME.currentTarget.name;
+  targetHintEl.textContent = GAME.currentTarget.hint;
+  GAME.countdown = GAME.timePerRound;
+  timerEl.textContent = GAME.countdown.toFixed(0)+'s';
+  GAME.matchedSince = 0;
+
+  roundTimerInterval = setInterval(()=>{
+    if (!GAME.running) { clearInterval(roundTimerInterval); return; }
+    GAME.countdown -= 1;
+    if (GAME.countdown <= 0) {
+      clearInterval(roundTimerInterval);
+      statusEl.textContent = `เวลาในรอบ ${GAME.currentRound} หมด!`;
+      // short delay then next
+      setTimeout(()=> nextRound(), 900);
+    } else {
+      timerEl.textContent = GAME.countdown.toFixed(0)+'s';
+    }
+  }, 1000);
+}
+
+// Evaluate pose on frames with hold requirement
+let lastEval = 0;
+async function evaluatePose(pose) {
+  if (!GAME.running || !pose || !GAME.currentTarget) return;
+  const now = Date.now();
+  // limit rate
+  if (now - lastEval < 120) return;
+  lastEval = now;
+
+  const tHeight = torsoHeight(pose.keypoints);
+  const matched = GAME.currentTarget.match(pose.keypoints, tHeight);
+
+  if (matched) {
+    if (!GAME.matchedSince) GAME.matchedSince = now;
+    const heldMs = now - GAME.matchedSince;
+    statusEl.textContent = `จับท่า... (${Math.min(999, Math.round(heldMs))}ms) — ${GAME.currentTarget.hint}`;
+    // confirm only after hold time
+    if (heldMs >= GAME.requiredHoldMs) {
+      const gained = Math.max(1, Math.round(GAME.countdown));
+      GAME.score += gained;
+      scoreEl.textContent = GAME.score;
+      statusEl.textContent = `จับท่าสำเร็จ! ได้ +${gained} คะแนน`;
+      beep(880,0.12,0.15);
+      // small delay then next round
+      setTimeout(()=> nextRound(), 700);
+      GAME.matchedSince = 0;
+    }
+  } else {
+    GAME.matchedSince = 0;
+    statusEl.textContent = `พยายามอีกนิด — ${GAME.currentTarget.hint}`;
+  }
+}
+
+// Calibration
+calibrateBtn.addEventListener('click', async ()=>{
+  if (!detector) return alert('โมเดลยังโหลดไม่เสร็จ');
+  statusEl.textContent = 'กำลังคาลิเบรต... ยืนนิ่งสักครู่';
+  await new Promise(r=>setTimeout(r, 700));
+  const poses = await detector.estimatePoses(video, {maxPoses:1, flipHorizontal:true});
+  const pose = poses && poses[0] ? poses[0] : null;
+  if (!pose) {
+    statusEl.textContent = 'ไม่พบร่างกาย ลองยืนให้ชัดและกดอีกครั้ง';
+    return;
+  }
+  const leftH = getKey(pose.keypoints, 'left_hip');
+  const rightH = getKey(pose.keypoints, 'right_hip');
+  const leftS = getKey(pose.keypoints, 'left_shoulder');
+  const rightS = getKey(pose.keypoints, 'right_shoulder');
+  if (leftH && rightH && leftS && rightS){
+    GAME.calibrated = {hipY: (leftH.y + rightH.y)/2, shoulderY: (leftS.y + rightS.y)/2};
+    statusEl.textContent = 'คาลิเบรตสำเร็จ';
+  } else {
+    statusEl.textContent = 'คาลิเบรตไม่สำเร็จ ลองอีกครั้ง';
+  }
+});
+
+// start button
+startBtn.addEventListener('click', ()=>{
+  if (!modelLoaded) {
+    alert('โมเดลยังไม่ได้โหลด — กรุณารอ');
+    return;
+  }
+  if (!GAME.running) startGame();
+  else {
+    if (confirm('ต้องการหยุดเกมแล้วเริ่มใหม่หรือไม่?')) {
+      startGame();
+    }
+  }
+});
+
+// Setup on load
+async function init(){
+  try {
+    await initCamera();
+  } catch (e) {
+    alert(e.message + '\n(ต้องใช้ HTTPS หรือ localhost เพื่อเข้าถึงกล้อง)');
+    statusEl.textContent = 'ไม่สามารถเข้าถึงกล้อง';
+    return;
+  }
+  await loadModel();
+
+  bestScoreEl.textContent = localStorage.getItem('pose_best') || 0;
+
+  // handle window resize
+  window.addEventListener('resize', resizeCanvasToVideo);
+  // idle loop keep canvas sized
+  requestAnimationFrame(function idle(){ resizeCanvasToVideo(); requestAnimationFrame(idle); });
+}
+
+init().catch(err => {
+  console.error(err);
+  statusEl.textContent = 'เกิดข้อผิดพลาด: ' + (err.message || err);
+});
+</script>
+</body>
+</html>
